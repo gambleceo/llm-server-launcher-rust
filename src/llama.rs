@@ -160,7 +160,7 @@ impl Build {
     }
 }
 
-fn app_dirs() -> Vec<PathBuf> {
+pub(crate) fn app_dirs() -> Vec<PathBuf> {
     let exe = env::current_exe().unwrap_or_default();
     // up to four levels: the program may sit in target/release of a checkout
     exe.ancestors().skip(1).take(5).map(Path::to_path_buf).collect()

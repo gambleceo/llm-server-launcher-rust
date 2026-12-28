@@ -10,12 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use llm_server_launcher::catalog::{self, Model};
-use llm_server_launcher::config::{Config, default_folder, lan_address, opencode_config};
+use llm_server_launcher::config::{Config, default_folder, lan_address, opencode_config, write_atomic};
 use llm_server_launcher::llama::{self, Build, Machine};
 use llm_server_launcher::monitor::{self, History, Monitor, Sample};
-use llm_server_launcher::params::{self, GROUPS, Kind, NETWORK, PARAMS, Param, Value, Values, relevant};
-use llm_server_launcher::recommend::recommend;
-use llm_server_launcher::server::{Server, State, end_process, port_busy, port_owner};
+use llm_server_launcher::params::{self, GROUPS, Kind, NETWORK, PARAMS, Param, STRATA, Value, Values, relevant};
+use llm_server_launcher::recommend::{best_engine, for_strata, recommend};
+use llm_server_launcher::server::{Engine, Launch, Run, Server, State, end_process, port_busy, port_owner};
+use llm_server_launcher::strata::{Profile, Strata};
 use slint::{CloseRequestResponse, ComponentHandle, Model as _, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 slint::include_modules!();
@@ -45,11 +46,13 @@ fn on_ui_thread(f: impl FnOnce(&mut Controller) + Send + 'static) {
 enum Question {
     Notice,
     StopOther { pid: u32 },
+    Prepare,
     Close,
 }
 
 struct Found {
     build: Result<Build, String>,
+    strata: Option<Strata>,
     models: Vec<Model>,
 }
 
@@ -59,6 +62,9 @@ struct Controller {
     pc: Machine,
     build: Option<Build>,
     trouble: String,
+    strata: Option<Strata>,
+    /// The selected model as Strata has prepared it.
+    profile: Option<Profile>,
     models: Vec<Model>,
     /// Indexes into `models` that match the search.
     shown: Vec<usize>,
@@ -119,7 +125,8 @@ impl Controller {
                 path => Build::probe(Path::new(path)).map_err(|e| format!("llama-server не отвечает: {e}")),
             };
             let models = catalog::scan(&folders);
-            on_ui_thread(move |c| c.loaded(Found { build, models }));
+            let strata = Strata::find();
+            on_ui_thread(move |c| c.loaded(Found { build, strata, models }));
         });
     }
 
@@ -129,7 +136,10 @@ impl Controller {
             Ok(build) => (Some(build), String::new()),
             Err(trouble) => (None, trouble),
         };
-        self.app().set_build(self.build.as_ref().map_or(String::new(), |b| format!("llama.cpp {}", b.short_version())).into());
+        self.strata = found.strata;
+        let llama = self.build.as_ref().map(|b| format!("llama.cpp {}", b.short_version()));
+        let strata = self.strata.as_ref().map(|s| format!("Strata {}", s.version));
+        self.app().set_build(llama.into_iter().chain(strata).collect::<Vec<_>>().join(", ").into());
         self.models = found.models;
         let wanted = self.model.as_ref().map_or(self.config.settings.last_model.clone(), Model::id);
         let pick = self.models.iter().position(|m| m.id() == wanted);
@@ -180,12 +190,15 @@ impl Controller {
         self.flush();
         self.model = index.and_then(|i| self.models.get(i)).cloned();
         (self.values, self.defaults) = Default::default();
+        self.profile = self.strata.as_ref().zip(self.model.as_ref()).and_then(|(s, m)| s.profile(m));
         if let Some(model) = self.model.as_ref().filter(|m| m.problem.is_empty()) {
-            let devices = self.build.as_ref().map_or(&[][..], |b| &b.devices);
-            self.defaults = recommend(model, devices, self.pc);
+            let id = model.id();
+            let own = self.config.settings.models.get(&id);
+            let engine = own.map_or("", |v| v.text("engine")).to_string();
+            self.defaults = self.recommended(model, &engine);
             self.values = self.defaults.clone();
             let settings = &mut self.config.settings;
-            settings.last_model = model.id();
+            settings.last_model = id;
             let own = settings.models.get(&settings.last_model);
             for (key, value) in settings.shared.0.iter().chain(own.iter().flat_map(|v| &v.0)) {
                 if let Some(value) = PARAMS.iter().find(|p| p.key == key).and_then(|p| p.accept(value)) {
@@ -219,6 +232,34 @@ impl Controller {
         self.refresh();
     }
 
+    /// The recommendation for an engine; an empty name means the best one.
+    fn recommended(&self, model: &Model, engine: &str) -> Values {
+        let devices = self.build.as_ref().map_or(&[][..], |b| &b.devices);
+        let mut values = recommend(model, devices, self.pc);
+        let best = best_engine(model, devices, self.profile.as_ref());
+        if self.strata.is_some() && (if engine.is_empty() { best } else { engine }) == STRATA {
+            for_strata(&mut values, self.profile.as_ref());
+        }
+        values.set("engine", best);
+        values
+    }
+
+    /// What was not changed by hand follows the recommendation for the new engine.
+    fn follow_engine(&mut self) {
+        let Some(model) = &self.model else { return };
+        let defaults = self.recommended(model, self.values.text("engine"));
+        for (key, value) in &defaults.0 {
+            if key != "engine" && self.values.get(key) == self.defaults.get(key) {
+                self.values.0.insert(key.clone(), value.clone());
+            }
+        }
+        self.defaults = defaults;
+    }
+
+    fn uses_strata(&self) -> bool {
+        self.values.text("engine") == STRATA
+    }
+
     fn usable(&self) -> bool {
         !self.values.0.is_empty()
     }
@@ -228,10 +269,15 @@ impl Controller {
     fn open_tab(&mut self, tab: i32) {
         self.app().set_tab(tab);
         let group = GROUPS.get(tab as usize).copied().unwrap_or_default();
-        self.field_params = PARAMS.iter().filter(|p| self.usable() && p.group == group).collect();
+        self.field_params = PARAMS.iter().filter(|p| self.usable() && p.group == group && self.offered(p)).collect();
         let fields: Vec<Field> = self.field_params.clone().into_iter().map(|p| self.field(p)).collect();
         self.fields.set_vec(fields);
         self.watch_load();
+    }
+
+    /// Without Strata there is no engine to choose.
+    fn offered(&self, param: &Param) -> bool {
+        param.key != "engine" || self.strata.is_some() || self.uses_strata()
     }
 
     fn options(&self, param: &Param) -> Vec<(String, String)> {
@@ -305,6 +351,9 @@ impl Controller {
             return;
         }
         self.values.0.insert(key.into(), value);
+        if key == "engine" {
+            self.follow_engine();
+        }
         self.unsaved = true;
         self.save_timer.start(TimerMode::SingleShot, Duration::from_millis(500), || {
             with(Controller::flush);
@@ -351,20 +400,30 @@ impl Controller {
                 self.fields.set_row_data(i, field);
             }
         }
-        let mut warning = self.trouble.clone();
+        let mut warning = if self.uses_strata() { String::new() } else { self.trouble.clone() };
         let mut command = String::new();
-        match self.command_line() {
-            Some(Ok(line)) => {
-                let program = self.build.as_ref().map_or(llama::EXE.into(), |b| b.path.to_string_lossy());
-                command = params::shell_line(&program, &line.args);
-                if !line.unknown.is_empty() && self.build.is_some() {
-                    warning = format!("Эта версия llama.cpp не знает: {}", line.unknown.join(", "));
+        if self.uses_strata() {
+            match (&self.strata, &self.profile) {
+                (None, _) => warning = "Strata не найдена. Положи её в папку strata рядом с приложением или выбери llama.cpp.".into(),
+                (_, None) => warning = "Strata ещё не готовила эту модель. Подготовка начнётся по кнопке запуска.".into(),
+                (Some(strata), _) => {
+                    command = params::shell_line(&strata.python().to_string_lossy(), &strata.server_args(&self.strata_config(), &self.values));
                 }
             }
-            Some(Err(e)) => warning = e,
-            None => {
-                if let Some(m) = self.model.as_ref().filter(|m| !m.problem.is_empty()) {
-                    warning = m.problem.clone();
+        } else {
+            match self.command_line() {
+                Some(Ok(line)) => {
+                    let program = self.build.as_ref().map_or(llama::EXE.into(), |b| b.path.to_string_lossy());
+                    command = params::shell_line(&program, &line.args);
+                    if !line.unknown.is_empty() && self.build.is_some() {
+                        warning = format!("Эта версия llama.cpp не знает: {}", line.unknown.join(", "));
+                    }
+                }
+                Some(Err(e)) => warning = e,
+                None => {
+                    if let Some(m) = self.model.as_ref().filter(|m| !m.problem.is_empty()) {
+                        warning = m.problem.clone();
+                    }
                 }
             }
         }
@@ -380,6 +439,41 @@ impl Controller {
         let empty = Default::default();
         let flags = self.build.as_ref().map_or(&empty, |b| &b.flags);
         Some(params::build_args(model, &self.values, flags, &self.config.key_path().to_string_lossy()))
+    }
+
+    fn strata_config(&self) -> PathBuf {
+        self.config.folder.join("strata-run.json")
+    }
+
+    /// Writes the config for Strata's server and says how to start it.
+    fn strata_launch(&self) -> Result<Launch, String> {
+        let (Some(strata), Some(profile), Some(model)) = (&self.strata, &self.profile, &self.model) else {
+            return Err("Strata не готова к запуску этой модели.".into());
+        };
+        let key = self.config.api_key().map_err(|e| format!("ключ доступа: {e}"))?;
+        let config = profile.run_config(strata, model, &self.values, &key, &self.server.log_path())?;
+        let file = self.strata_config();
+        write_atomic(&file, &format!("{config:#}")).map_err(|e| format!("файл настроек Strata: {e}"))?;
+        Ok(Launch {
+            program: strata.python(),
+            args: strata.server_args(&file, &self.values),
+            folder: Some(strata.root.clone()),
+            port: self.values.int("port") as u16,
+            engine: Engine::Strata,
+        })
+    }
+
+    fn llama_launch(&self) -> Option<Result<Launch, String>> {
+        let (line, build) = (self.command_line()?, self.build.as_ref()?);
+        // llama-server needs the key file to exist
+        let line = line.and_then(|l| self.config.api_key().map(|_| l).map_err(|e| format!("ключ доступа: {e}")));
+        Some(line.map(|line| Launch {
+            program: build.path.clone(),
+            args: line.args,
+            folder: None,
+            port: self.values.int("port") as u16,
+            engine: Engine::Llama,
+        }))
     }
 
     /// Writes pending changes. Only differences from the recommendation are stored.
@@ -425,23 +519,54 @@ impl Controller {
 
     fn start(&mut self) {
         self.flush();
-        let (Some(line), Some(build), Some(model)) = (self.command_line(), &self.build, &self.model) else { return };
-        // llama-server needs the key file to exist
-        let line = match line.and_then(|l| self.config.api_key().map(|_| l).map_err(|e| format!("ключ доступа: {e}"))) {
-            Ok(line) => line,
-            Err(e) => return self.tell(&format!("Запустить не получилось. {e}")),
-        };
         let port = self.values.int("port") as u16;
+        if self.uses_strata() && self.profile.is_none() {
+            return self.offer_preparation();
+        }
         if port_busy(port) {
             return self.port_taken(port);
         }
-        let result = self.server.start(&build.path, &line.args, port, &model.id(), &model.name);
+        let launch = if self.uses_strata() { Some(self.strata_launch()) } else { self.llama_launch() };
+        match launch {
+            Some(Ok(launch)) => self.launch(&launch),
+            Some(Err(e)) => self.tell(&format!("Запустить не получилось. {e}")),
+            None => {}
+        }
+    }
+
+    fn launch(&mut self, launch: &Launch) {
+        let Some(model) = &self.model else { return };
+        let result = self.server.start(launch, &model.id(), &model.name);
         self.log.clear();
         self.app().set_speed("".into());
         match result {
             Ok(()) => self.open_tab(LOG_TAB),
-            Err(e) => self.tell(&format!("llama-server не запустился: {e}")),
+            Err(e) => self.tell(&format!("Программа {} не запустилась: {e}", launch.program.display())),
         }
+    }
+
+    fn offer_preparation(&mut self) {
+        let Some(size) = self.model.as_ref().filter(|_| self.strata.is_some()).map(|m| gigabytes(m.size)) else { return };
+        self.ask(
+            Question::Prepare,
+            &format!(
+                "Strata должна один раз подготовить эту модель. Она запишет на диск свои файлы (не больше размера модели, {size}) \
+                 и для некоторых моделей скачает MTP-слой, около 5 ГБ. Сами файлы GGUF не изменятся."
+            ),
+            &["Подготовить", "Отмена"],
+        );
+    }
+
+    fn prepare(&mut self) {
+        let (Some(strata), Some(model)) = (&self.strata, &self.model) else { return };
+        let launch = Launch {
+            program: strata.python(),
+            args: strata.prepare_args(model),
+            folder: Some(strata.root.clone()),
+            port: 0,
+            engine: Engine::Strata,
+        };
+        self.launch(&launch);
     }
 
     /// Offers to stop another llama-server on the port. Other programs are never touched.
@@ -504,13 +629,19 @@ impl Controller {
         } else if let Some(failure) = update.failure {
             self.open_tab(LOG_TAB);
             self.tell(&failure);
+        } else if update.done {
+            self.notice("Модель подготовлена, можно запускать");
+            self.reload();
         }
     }
 
     fn show_state(&self) {
-        let name = self.server.current().map_or(String::new(), |r| format!(": {}", r.name));
+        let run = self.server.current();
+        let job = run.as_ref().is_some_and(Run::is_job);
+        let name = run.map_or(String::new(), |r| format!(": {}", r.name));
         let (state, text) = match self.state {
             State::Stopped => (ServerState::Stopped, "Остановлен".into()),
+            State::Starting if job => (ServerState::Starting, format!("Готовится для Strata{name}")),
             State::Starting => (ServerState::Starting, format!("Загружается{name}")),
             State::Running => (ServerState::Running, format!("Работает{name}")),
             State::Stopping => (ServerState::Stopping, format!("Останавливается{name}")),
@@ -519,7 +650,7 @@ impl Controller {
         app.set_state(state);
         app.set_state_text(text.into());
         app.set_can_start(match self.state {
-            State::Stopped => self.usable() && self.build.is_some(),
+            State::Stopped => self.usable() && if self.uses_strata() { self.strata.is_some() } else { self.build.is_some() },
             State::Stopping => false,
             _ => true,
         });
@@ -586,7 +717,7 @@ impl Controller {
     }
 
     fn open_chat(&mut self) {
-        let Some(run) = self.server.current() else { return };
+        let Some(run) = self.server.current().filter(|r| !r.is_job()) else { return };
         self.copy_with_key(|_, key| key, "Ключ скопирован: вставь его в настройках чата, поле API Key");
         if let Err(e) = open::that_detached(format!("http://127.0.0.1:{}", run.port)) {
             self.tell(&format!("Браузер не открылся: {e}"));
@@ -618,6 +749,7 @@ impl Controller {
         self.app().set_overlay(Overlay::None);
         match (std::mem::replace(&mut self.question, Question::Notice), index) {
             (Question::StopOther { pid }, 0) => self.stop_other_and_start(pid),
+            (Question::Prepare, 0) => self.prepare(),
             (Question::Close, 0) => {
                 let _ = slint::quit_event_loop();
             }
@@ -715,6 +847,9 @@ fn connect(ui: &MainWindow) {
     on!(on_copy_opencode, |c| c.copy_opencode());
     on!(on_copy_command, |c| {
         let command = c.app().get_command();
+        if c.uses_strata() && let Err(e) = c.strata_launch() {
+            return c.tell(&e);
+        }
         c.copy(&command, "Команда скопирована")
     });
     on!(on_copy_log, |c| {
@@ -789,6 +924,8 @@ fn main() -> Result<(), slint::PlatformError> {
         pc: Machine::detect(),
         build: None,
         trouble: String::new(),
+        strata: None,
+        profile: None,
         models: vec![],
         shown: vec![],
         search: String::new(),

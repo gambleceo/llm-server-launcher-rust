@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use llm_server_launcher::server::{Server, State, Update, explain, parse_speed, port_busy, port_owner};
+use llm_server_launcher::server::{Engine, Launch, Server, State, Update, explain, parse_speed, parse_strata_speeds, port_busy, port_owner};
 
 const PORT: &str = "LAUNCHER_TEST_PORT";
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -16,6 +16,19 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 #[ignore]
 fn stand_in() {
     let Ok(port) = env::var(PORT) else { return };
+    if port == "job" || port == "parent" {
+        println!("10%\r55%\r100%");
+        if port == "job" {
+            std::process::exit(0);
+        }
+        // a step of the job in a process of its own
+        let next = free_port().to_string();
+        let args = ["--exact", "stand_in", "--ignored", "--nocapture"];
+        let mut child = std::process::Command::new(env::current_exe().unwrap()).args(args).env(PORT, &next).spawn().unwrap();
+        println!("child {next}");
+        child.wait().unwrap();
+        return;
+    }
     if port == "fail" {
         println!("error loading model: unknown model architecture: 'x'");
         std::process::exit(1);
@@ -33,11 +46,19 @@ fn stand_in() {
 
 fn start(server: &Server, port: &str) -> u16 {
     let number = port.parse().unwrap_or(1);
+    launch(server, port, number);
+    number
+}
+
+fn stand_in_launch(port: u16) -> Launch {
+    let args = ["--exact", "stand_in", "--ignored", "--nocapture"].map(String::from).into();
+    Launch { program: env::current_exe().unwrap(), args, folder: None, port, engine: Engine::Llama }
+}
+
+fn launch(server: &Server, port: &str, number: u16) {
     // the stand-in inherits the variable; tests in this file run one at a time
     unsafe { env::set_var(PORT, port) };
-    let args = ["--exact", "stand_in", "--ignored", "--nocapture"].map(String::from);
-    server.start(&env::current_exe().unwrap(), &args, number, "/m.gguf", "M").unwrap();
-    number
+    server.start(&stand_in_launch(number), "/m.gguf", "M").unwrap();
 }
 
 fn free_port() -> u16 {
@@ -110,8 +131,38 @@ fn a_failed_start_is_explained() {
     let failure = wait(&server, "failure", |u| u.failure.is_some()).failure.unwrap();
     assert!(failure.contains("при запуске (код 1)") && failure.contains("Обнови llama.cpp"), "{failure}");
     assert_eq!(server.state(), State::Stopped);
-    assert!(server.start(&PathBuf::from("no-such-program"), &[], 1, "", "").is_err());
+    assert!(server.start(&Launch { program: PathBuf::from("no-such-program"), ..stand_in_launch(1) }, "", "").is_err());
     assert_eq!(server.state(), State::Stopped);
+}
+
+#[test]
+fn a_job_ends_quietly_and_takes_its_steps_along() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().into(), || {});
+    launch(&server, "job", 0);
+    let lines = Mutex::new(vec![]);
+    wait(&server, "done", |u| {
+        lines.lock().unwrap().extend(u.lines.clone());
+        assert!(u.failure.is_none());
+        u.done
+    });
+    assert!(lines.lock().unwrap().contains(&"100%".to_string()));
+
+    launch(&server, "parent", 0);
+    let step = Mutex::new(0);
+    wait(&server, "the step", |u| {
+        if let Some(port) = u.lines.iter().find_map(|l| l.strip_prefix("child ")) {
+            *step.lock().unwrap() = port.parse().unwrap();
+        }
+        let port = *step.lock().unwrap();
+        port != 0 && port_busy(port)
+    });
+    server.stop();
+    let end = wait(&server, "stopped", |u| u.state == State::Stopped);
+    assert!(!end.done && end.failure.is_none());
+    thread::sleep(Duration::from_millis(200));
+    assert!(!port_busy(*step.lock().unwrap()));
 }
 
 #[test]
@@ -123,5 +174,7 @@ fn log_lines() {
     assert_eq!(explain(&logged.map(String::from)).unwrap(), "init: K cache type q8_0 does not fit");
     assert_eq!(explain(&["all good".into()]), None);
     assert_eq!(parse_speed("slot print_timing: id  0 |  eval time =  1256.90 ms / 24 tokens ( 54.65 ms per token, 18.30 tokens per second)"), Some((false, 18.3)));
+    let answer = "strata serve: prompt 10388 tokens = 0 reused + 10388 read in 5141 ms (2020.7 tok/s), 34 generated in 471 ms (72.2 tok/s), drafts accepted 12 of 31";
+    assert_eq!(parse_strata_speeds(answer), Some((2020.7, 72.2)));
     assert_eq!(parse_speed("total time = 4003.63 ms / 2072 tokens"), None);
 }

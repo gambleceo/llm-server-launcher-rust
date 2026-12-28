@@ -1,4 +1,4 @@
-//! Runs llama-server and watches it.
+//! Runs a server (llama-server or Strata's) and watches it. Preparing a model for Strata is watched the same way.
 //!
 //! The server writes to a log file instead of a pipe, so it can outlive this program. running.json remembers it, and
 //! the next start of the launcher picks it up again.
@@ -38,6 +38,32 @@ pub struct Run {
     /// Path of the model file.
     pub model: String,
     pub name: String,
+    #[serde(default)]
+    pub engine: Engine,
+}
+
+impl Run {
+    /// Not a server: a model is being prepared for Strata.
+    pub fn is_job(&self) -> bool {
+        self.port == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Engine {
+    #[default]
+    Llama,
+    Strata,
+}
+
+/// What to start.
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub folder: Option<PathBuf>,
+    /// 0 for a job that is not a server.
+    pub port: u16,
+    pub engine: Engine,
 }
 
 #[derive(Default)]
@@ -50,6 +76,7 @@ struct Shared {
     prompt_speed: f64,
     speed: f64,
     failure: Option<String>,
+    done: bool,
 }
 
 /// What changed since the last look.
@@ -60,6 +87,8 @@ pub struct Update {
     /// Tokens per second of the last answer: reading the prompt, generating.
     pub speeds: (f64, f64),
     pub failure: Option<String>,
+    /// A job has just ended well.
+    pub done: bool,
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -101,25 +130,30 @@ impl Server {
             lines: std::mem::take(&mut s.fresh_lines),
             speeds: (s.prompt_speed, s.speed),
             failure: s.failure.take(),
+            done: std::mem::take(&mut s.done),
         }
     }
 
-    pub fn start(&self, program: &Path, args: &[String], port: u16, model: &str, name: &str) -> io::Result<()> {
+    pub fn start(&self, launch: &Launch, model: &str, name: &str) -> io::Result<()> {
         if self.state() != State::Stopped {
             return Ok(());
         }
         fs::create_dir_all(&self.folder)?;
-        let log = File::create(self.log_path())?;
-        let mut command = Command::new(program);
-        command.args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        if let Some(folder) = program.parent().filter(|p| p.is_dir()) {
+        File::create(self.log_path())?;
+        let log = File::options().append(true).open(self.log_path())?; // Strata's engine adds lines of its own
+        let mut command = Command::new(&launch.program);
+        command.args(&launch.args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        if launch.engine == Engine::Strata {
+            command.env("PYTHONNOUSERSITE", "1").env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+        }
+        if let Some(folder) = launch.folder.as_deref().or(launch.program.parent()).filter(|p| p.is_dir()) {
             command.current_dir(folder);
         }
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0); // Ctrl+C in the terminal is not for it
         let child = hidden(&mut command).spawn()?;
         let started = start_time(child.id()).unwrap_or(0);
-        let run = Run { pid: child.id(), started, port, model: model.into(), name: name.into() };
+        let run = Run { pid: child.id(), started, port: launch.port, model: model.into(), name: name.into(), engine: launch.engine };
         let _ = write_atomic(&self.folder.join("running.json"), &serde_json::to_string(&run)?);
         self.watch(run, Some(child), State::Starting);
         Ok(())
@@ -189,13 +223,14 @@ struct Watcher {
 impl Watcher {
     fn run(mut self) {
         let mut stopping: Option<Instant> = None;
+        let mut family = Vec::new();
         let code = loop {
             self.read_log();
             if let Some(code) = self.exited() {
                 break code;
             }
             let mut s = lock(&self.shared);
-            if s.state == State::Starting {
+            if s.state == State::Starting && !self.run.is_job() {
                 drop(s);
                 let healthy = healthy(self.run.port);
                 s = lock(&self.shared);
@@ -209,7 +244,7 @@ impl Watcher {
             if s.stop {
                 drop(s);
                 let since = *stopping.get_or_insert_with(|| {
-                    end_process(self.run.pid, false);
+                    family = end_process(self.run.pid, false);
                     Instant::now()
                 });
                 if since.elapsed() > Duration::from_secs(8) {
@@ -221,14 +256,27 @@ impl Watcher {
                 drop(self.shared.1.wait_timeout(s, pause));
             }
         };
+        // Strata's engine needs seconds to give its memory back, and the next model needs that memory
+        let limit = Instant::now() + Duration::from_secs(15);
+        while family.iter().any(|(pid, started)| start_time(*pid) == Some(*started)) && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(50));
+        }
         self.read_log();
         let _ = fs::remove_file(&self.record);
         let mut s = lock(&self.shared);
-        if !s.stop {
-            let when = if s.state == State::Starting { "при запуске" } else { "во время работы" };
+        if self.run.is_job() && matches!(code, Some(0) | None) {
+            s.done = !s.stop;
+        } else if !s.stop {
+            let what = match (self.run.is_job(), self.run.engine, s.state) {
+                (true, ..) => "Подготовка модели прервалась",
+                (_, Engine::Llama, State::Starting) => "llama-server завершился при запуске",
+                (_, Engine::Llama, _) => "llama-server завершился во время работы",
+                (_, Engine::Strata, State::Starting) => "Strata завершилась при запуске",
+                (_, Engine::Strata, _) => "Strata завершилась во время работы",
+            };
             let code = code.map_or(String::new(), |c| format!(" (код {c})"));
             let reason = explain(&s.tail).unwrap_or_else(|| "Причина в журнале.".into());
-            s.failure = Some(format!("llama-server завершился {when}{code}. {reason}"));
+            s.failure = Some(format!("{what}{code}. {}", reason.trim_start_matches("error: ")));
         }
         s.state = State::Stopped;
         s.run = None;
@@ -258,7 +306,11 @@ impl Watcher {
             match parse_speed(&line) {
                 Some((true, speed)) => s.prompt_speed = speed,
                 Some((false, speed)) => s.speed = speed,
-                None => {}
+                None => {
+                    if let Some(speeds) = parse_strata_speeds(&line) {
+                        (s.prompt_speed, s.speed) = speeds;
+                    }
+                }
             }
             s.tail.push(line.clone());
             s.fresh_lines.push(line);
@@ -293,7 +345,9 @@ impl LogTail {
         let _ = file.read_to_end(&mut self.rest);
         let Some(end) = self.rest.iter().rposition(|&b| b == b'\n') else { return vec![] };
         let whole: Vec<u8> = self.rest.drain(..=end).collect();
-        String::from_utf8_lossy(&whole).lines().map(str::trim_end).filter(|l| !l.is_empty()).map(str::to_string).collect()
+        // a progress line rewrites itself with \r: only its last state counts
+        let last = |line: &str| line.trim_end().rsplit('\r').next().unwrap_or_default().to_string();
+        String::from_utf8_lossy(&whole).lines().map(last).filter(|l| !l.is_empty()).collect()
     }
 }
 
@@ -310,12 +364,26 @@ fn start_time(pid: u32) -> Option<u64> {
 }
 
 /// Asks politely first where that is possible; a Windows console program without a window can only be ended.
-pub fn end_process(pid: u32, force: bool) {
-    with_process(pid, |process| {
+/// Its child processes end with it: Strata's engine and the steps of a preparation are such.
+/// Returns the pid and start time of each.
+pub fn end_process(pid: u32, force: bool) -> Vec<(u32, u64)> {
+    let Ok(mut system) = System::new() else { return vec![] };
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let mut family: Vec<&Process> = system.process(Pid::from_u32(pid)).into_iter().collect();
+    let mut next = 0;
+    while let Some(parent) = family.get(next).copied() {
+        // a pid can be reused, so a real child is not older than its parent
+        family.extend(system.processes().values().filter(|p| {
+            p.parent() == Some(parent.pid()) && p.start_time() >= parent.start_time() && p.thread_kind().is_none()
+        }));
+        next += 1;
+    }
+    for process in &family {
         if force || process.kill_with(Signal::Term).is_none() {
             process.kill();
         }
-    });
+    }
+    family.iter().map(|p| (p.pid().as_u32(), p.start_time())).collect()
 }
 
 fn healthy(port: u16) -> bool {
@@ -350,10 +418,21 @@ pub fn parse_speed(line: &str) -> Option<(bool, f64)> {
     Some((what.trim_end().ends_with("prompt"), speed))
 }
 
-/// (what llama.cpp prints, what to tell the user)
+static STRATA_SPEED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^strata serve: prompt .* read in [\d.]+ ms \(([\d.]+) tok/s\), \d+ generated in [\d.]+ ms \(([\d.]+) tok/s\)").unwrap()
+});
+
+/// Tokens per second (reading the prompt, generating) from the line Strata's engine writes after an answer.
+pub fn parse_strata_speeds(line: &str) -> Option<(f64, f64)> {
+    let found = STRATA_SPEED.captures(line)?;
+    Some((found[1].parse().ok()?, found[2].parse().ok()?))
+}
+
+/// (what the servers print, what to tell the user)
 static HINTS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     [
         ("(?i)unknown model architecture", "Эта версия llama.cpp не знает такую модель. Обнови llama.cpp."),
+        ("(?i)not enough free disk space", "Не хватает места на диске для подготовленных файлов."),
         (
             "(?i)OutOfDeviceMemory|out of memory|failed to allocate|unable to allocate|Compute error",
             "Не хватило памяти. Увеличь резерв видеопамяти, уменьши контекст или закрой программы, занимающие видеокарту.",

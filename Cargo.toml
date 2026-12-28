@@ -1,9 +1,9 @@
 [package]
 name = "llm-server-launcher"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Lightweight cross-platform launcher for llama.cpp's llama-server, tuned for AMD Radeon"
+description = "Lightweight cross-platform launcher for llama.cpp and Strata, tuned for AMD Radeon"
 repository = "https://github.com/gambleceo/llm-server-launcher-rust"
 publish = false
 

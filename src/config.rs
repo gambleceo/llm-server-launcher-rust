@@ -44,11 +44,19 @@ pub fn default_folder() -> PathBuf {
     base.join("llm-server-launcher")
 }
 
-/// Replaces the file only after the new content is completely written.
+/// Replaces the file only after the new content is completely written. Only this user can read it on Linux.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text)?;
+    private_file(&tmp)?.write_all(text.as_bytes())?;
     fs::rename(tmp, path)
+}
+
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 impl Config {
@@ -99,11 +107,7 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        writeln!(options.open(path)?, "{key}")?;
+        writeln!(private_file(&path)?, "{key}")?;
         Ok(key)
     }
 }
@@ -122,7 +126,7 @@ pub fn opencode_config(base_url: &str, key: &str, alias: &str, name: &str, ctx: 
         "$schema": "https://opencode.ai/config.json",
         "model": format!("local/{alias}"),
         "providers": { "local": {
-            "name": "Local llama.cpp",
+            "name": "Local LLM",
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": { "baseURL": base_url, "apiKey": key },
             "models": { alias: { "name": name, "limit": { "context": ctx, "output": (ctx / 2).min(16384) } } },

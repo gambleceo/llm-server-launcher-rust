@@ -78,6 +78,14 @@ fn quants(text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// The path without "-00001-of-00004.gguf": the same for all files of a model.
+pub(crate) fn without_shard(path: &str) -> String {
+    match SHARD.captures(path) {
+        Some(m) => m[1].into(),
+        None => path.into(),
+    }
+}
+
 fn stem(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     SHARD_TAIL.replace(&stem, "").into_owned()
@@ -228,6 +236,9 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Model> {
         let mut groups: BTreeMap<(PathBuf, String, usize), BTreeMap<usize, PathBuf>> = BTreeMap::new();
         for path in files {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if path.with_file_name(format!("{name}.prepared.json")).exists() {
+                continue; // Strata's working copy of a model
+            }
             if let Some(m) = SHARD.captures(&name) {
                 let (no, count) = (m[2].parse().unwrap_or(0), m[3].parse().unwrap_or(0));
                 let folder = path.parent().unwrap_or(root).to_path_buf();

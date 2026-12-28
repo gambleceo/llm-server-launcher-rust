@@ -394,7 +394,7 @@ component LogPage inherits VerticalLayout {
             }
         }
         if App.log.length == 0: Text {
-            text: "Здесь появится вывод llama-server";
+            text: "Здесь появится вывод сервера";
             color: Theme.dim;
         }
     }
@@ -853,7 +853,7 @@ export component MainWindow inherits Window {
         sheet-width: 420px;
         dismissed => { App.overlay = Overlay.none; }
         Text {
-            text: "Запускает llama-server из llama.cpp и подбирает настройки для видеокарт AMD.";
+            text: "Запускает модели через llama.cpp или Strata и подбирает настройки для видеокарт AMD.";
             wrap: word-wrap;
         }
         AboutSlint { height: 120px; }

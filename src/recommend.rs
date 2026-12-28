@@ -8,6 +8,10 @@
 //!   * filling the card to the brim makes Windows move a part to RAM, and prompts are read at 600 tok/s instead of
 //!     2100 to 2900. The MoE cache needs a 2 GB reserve to stay clear of that.
 //!
+//! Strata on the same Qwen4 UD-Q4_K_XL: 160 / 117 / 138 with its draft layer at depth 3, so it wins wherever a MoE model
+//! does not fit. It keeps the cache of experts filled by what the answer uses, and drafts with a layer that stays on the
+//! card. Less than 2 GB of reserve was not tried.
+//!
 //! A 111 GB MoE model, 6 times the card:
 //!   * `--ubatch-size 2048` instead of 512 reads long prompts about 9 times faster;
 //!   * auto placement (`--fit`) generates as fast as hand-tuned `--n-cpu-moe` (20.5 against 20.8 tok/s) and cannot
@@ -16,19 +20,47 @@
 
 use crate::catalog::Model;
 use crate::llama::{Device, Machine, best_device};
-use crate::params::Values;
+use crate::params::{LLAMA, STRATA, Values};
+use crate::strata::Profile;
+
+/// Changes the recommendation for llama.cpp into the one for Strata.
+pub fn for_strata(v: &mut Values, profile: Option<&Profile>) {
+    v.set("reserve", 2048);
+    v.set("kv_type_k", "q8_0");
+    if let Some(profile) = profile {
+        v.set("mtp", profile.has_draft_layer());
+        v.set("mtp_depth", profile.draft_depth().clamp(2, 16));
+    }
+}
+
+/// Strata is worth it for a MoE model that does not fit the card, once the model is prepared.
+pub fn best_engine(model: &Model, devices: &[Device], profile: Option<&Profile>) -> &'static str {
+    if profile.is_some() && model.is_moe() && offloads(model, devices) { STRATA } else { LLAMA }
+}
+
+fn card_memory(devices: &[Device]) -> f64 {
+    best_device(devices).filter(|d| !d.is_integrated()).map_or(0, |d| d.total_mib << 20) as f64
+}
+
+/// What the card would have to hold.
+fn weights(model: &Model) -> f64 {
+    model.size.saturating_sub(model.tables) as f64
+}
+
+fn offloads(model: &Model, devices: &[Device]) -> bool {
+    weights(model) > card_memory(devices) * 0.85 // the rest of the card goes to context and compute buffers
+}
 
 pub fn recommend(model: &Model, devices: &[Device], pc: Machine) -> Values {
     let gpu = best_device(devices);
-    let vram = gpu.filter(|d| !d.is_integrated()).map_or(0, |d| d.total_mib << 20);
-    let weights = model.size.saturating_sub(model.tables) as f64; // what the card would have to hold
-    let offloads = weights > vram as f64 * 0.85; // the rest of the card goes to context and compute buffers
+    let offloads = offloads(model, devices);
     let fits_ram = (model.size as f64) < pc.ram as f64 * 0.9;
     let big_moe = model.is_moe() && offloads;
-    let cache = big_moe && weights <= vram as f64 * 2.0; // not measured on models that are larger against the card
+    let cache = big_moe && weights(model) <= card_memory(devices) * 2.0; // not measured on models that are larger against the card
     let vendor_sampling = model.temp.is_some() || model.top_p.is_some() || model.top_k.is_some();
 
     let mut v = Values::default();
+    v.set("engine", LLAMA);
     v.set("ctx", if model.context > 0 { model.context.clamp(1024, 65536) } else { 65536 });
     v.set("reasoning", "");
     v.set("effort", "");

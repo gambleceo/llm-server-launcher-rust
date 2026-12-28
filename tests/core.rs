@@ -6,8 +6,9 @@ use llm_server_launcher::catalog::{Model, scan};
 use llm_server_launcher::config::{Config, opencode_config};
 use llm_server_launcher::gguf::{self, Value as Meta};
 use llm_server_launcher::llama::{Build, Device, Machine, best_device, parse_devices, parse_flags};
-use llm_server_launcher::params::{PARAMS, Value, Values, build_args, shell_line, split_extra};
-use llm_server_launcher::recommend::recommend;
+use llm_server_launcher::params::{PARAMS, Value, Values, build_args, relevant, shell_line, split_extra};
+use llm_server_launcher::recommend::{best_engine, for_strata, recommend};
+use llm_server_launcher::strata::Strata;
 
 const HELP: &str = "\
 ----- common params -----
@@ -171,6 +172,8 @@ fn scan_groups_shards_and_skips_helpers() {
     make_gguf(&root.join(".cache/ghost.gguf"), &moe_meta("ghost"));
     make_gguf(&root.join("MTP/mtp-Big-Q8_0.gguf"), &moe_meta("draft"));
     make_gguf(&root.join("dflash2-Big-Q8_0.gguf"), &moe_meta("draft"));
+    make_gguf(&root.join("prepared/trunk40.gguf"), &moe_meta("copy"));
+    fs::write(root.join("prepared/trunk40.gguf.prepared.json"), "{}").unwrap();
     let models = scan(&[root.into(), root.join("s")]); // overlapping folders do not duplicate models
     let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["Big Name", "Part", "Test MoE 35B"]);
@@ -348,6 +351,87 @@ fn opencode() {
     let config: serde_json::Value = serde_json::from_str(&opencode_config("http://h:1/v1", "k", "a", "A", 8192)).unwrap();
     assert_eq!(config["model"], "local/a");
     assert_eq!(config["providers"]["local"]["models"]["a"]["limit"]["output"], 4096);
+}
+
+/// A folder with Strata, a prepared Qwen4 model and its run config.
+fn strata(dir: &Path, model: &Model) -> Strata {
+    let (root, configs, prepared) = (dir.join("strata"), dir.join("install"), dir.join("prepared"));
+    let python = if cfg!(windows) { "python/python.exe" } else { "python/bin/python3" };
+    for file in [root.join("VERSION"), root.join("serve/server.py"), root.join(python)] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "0.1.96\n").unwrap();
+    }
+    for file in ["dense.bin", "draft_vocab.bin"] {
+        fs::create_dir_all(prepared.join("mtp-rt-blk40")).unwrap();
+        fs::write(prepared.join("mtp-rt-blk40").join(file), "").unwrap();
+    }
+    fs::create_dir_all(&configs).unwrap();
+    let config = serde_json::json!({
+        "exe": "component:engine", "arch": "qwen4exp_q4_lite", "model_name": "own-name", "gpu": 1, "drafting": "off", "thinking": "on",
+        "args": ["--native", prepared.join("trunk40.gguf"), "--ple-gguf", model.id(), "--spec", "2", "--vision", "--kv", "int8", "--max-context", "65536"],
+        "args_written": ["x"], "ui_choice": true, "vision": {"exe": "x"},
+    });
+    fs::write(configs.join("strata-a.json"), config.to_string()).unwrap();
+    fs::write(configs.join("strata-b.json"), r#"{"args": ["--native", "other.gguf"]}"#).unwrap();
+    fs::write(configs.join("strata-c.json"), "{oops").unwrap();
+    Strata::open(&root, &configs).unwrap()
+}
+
+#[test]
+fn strata_is_recommended_for_a_prepared_moe_that_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = moe(dir.path());
+    let profile = strata(dir.path(), &m).profile(&m);
+    let devices = parse_devices(DEVICES);
+    let engine = |size, experts, profile| best_engine(&Model { size, experts, ..m.clone() }, &devices, profile);
+    assert_eq!(engine(24_000_000_000, 8, profile.as_ref()), "strata");
+    assert_eq!(engine(24_000_000_000, 8, None), "llama");
+    assert_eq!(engine(24_000_000_000, 0, profile.as_ref()), "llama");
+    assert_eq!(engine(10_000_000_000, 8, profile.as_ref()), "llama");
+    let other = Model { path: dir.path().join("other-model.gguf"), ..m.clone() };
+    assert!(strata(dir.path(), &m).profile(&other).is_none());
+    assert!(Strata::open(&dir.path().join("nothing"), dir.path()).is_none());
+}
+
+#[test]
+fn strata_gets_the_settings_of_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = moe(dir.path());
+    let strata = strata(dir.path(), &m);
+    let profile = strata.profile(&m).unwrap();
+    let mut v = recommend(&m, &parse_devices(DEVICES), PC);
+    for_strata(&mut v, Some(&profile));
+    v.set("engine", "strata");
+    assert_eq!((v.on("mtp"), v.int("mtp_depth"), v.int("reserve")), (true, 3, 2048));
+    v.set("ctx", 16384);
+    v.set("reasoning", "off");
+    v.set("lan", true);
+    v.set("alias", "mine");
+    let make = |v: &Values| profile.run_config(&strata, &m, v, "secret", Path::new("server.log")).unwrap();
+    let args = |c: &serde_json::Value| -> Vec<String> { c["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().into()).collect() };
+
+    let config = make(&v);
+    let list = args(&config);
+    assert_eq!(after(&list, "--max-context"), Some("16384"));
+    assert_eq!(after(&list, "--kv-resident"), Some("16384"));
+    assert_eq!(after(&list, "--vram-reserve-mib"), Some("2048"));
+    assert_eq!(after(&list, "--spec"), Some("3"));
+    assert!(!list.contains(&"--vision".into()));
+    assert!(config["qwen4_mtp"].as_str().unwrap().ends_with("mtp-rt-blk40"));
+    assert_eq!((&config["model_name"], &config["aliases"][0], &config["api_key"]), (&"own-name".into(), &"mine".into(), &"secret".into()));
+    assert_eq!((&config["reasoning_effort"], &config["sampling"]["temperature"], &config["gpu"]), (&"none".into(), &1.0.into(), &1.into()));
+    for gone in ["args_written", "ui_choice", "vision", "thinking"] {
+        assert!(config.get(gone).is_none(), "{gone}");
+    }
+    let line = strata.server_args(Path::new("run.json"), &v);
+    assert_eq!((after(&line, "--config"), after(&line, "--host")), (Some("run.json"), Some("0.0.0.0")));
+    assert!(!line.contains(&"secret".into()));
+
+    v.set("mtp", false);
+    assert!(make(&v).get("qwen4_mtp").is_none());
+    v.set("ctx", m.context + 1);
+    assert!(profile.run_config(&strata, &m, &v, "", Path::new("")).is_err());
+    assert!(relevant("reserve", &m, &v) && !relevant("ubatch", &m, &v));
 }
 
 /// The repository is public.

@@ -1,4 +1,4 @@
-//! Every setting the window shows, and how it becomes llama-server arguments.
+//! Every setting the window shows, and how it becomes llama-server arguments. Strata's side is in strata.rs.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -134,6 +134,8 @@ const fn float(low: f64, high: f64) -> Kind {
 }
 
 pub const PARAMS: &[Param] = &[
+    p("engine", "Движок", MAIN, Kind::Choice(&[(LLAMA, "llama.cpp"), (STRATA, "Strata")]), "",
+      "Strata быстрее для MoE, которые не помещаются в видеопамять. Модель для неё один раз готовится и занимает место на диске."),
     p("ctx", "Контекст, токенов", MAIN, int(1024, 2_097_152, 4096), "--ctx-size",
       "Сколько текста модель держит в памяти. Чем больше, тем больше видеопамяти нужно."),
     p("reasoning", "Размышления", MAIN,
@@ -200,16 +202,29 @@ impl Param {
     }
 }
 
+/// Values of the "engine" setting.
+pub const LLAMA: &str = "llama";
+pub const STRATA: &str = "strata";
+/// What the launcher passes on to Strata; it decides the rest itself.
+const STRATA_KEYS: &[&str] = &[
+    "engine", "ctx", "reasoning", "effort", "reserve", "kv_type_k", "mtp", "mtp_depth", "temp", "top_p", "top_k", "min_p", "presence",
+    "repeat", "lan", "port", "alias",
+];
+
 /// Whether the setting does anything for this model with the current values.
 pub fn relevant(key: &str, model: &Model, v: &Values) -> bool {
+    let strata = v.text("engine") == STRATA;
+    if strata && !STRATA_KEYS.contains(&key) {
+        return false;
+    }
     let manual = v.text("placement") == "manual";
     match key {
         "vision" => !v.text("mmproj").is_empty(),
-        "mtp" => model.has_mtp,
-        "mtp_depth" => model.has_mtp && v.on("mtp"),
+        "mtp" => strata || model.has_mtp,
+        "mtp_depth" => (strata || model.has_mtp) && v.on("mtp"),
         "gpu_layers" => manual,
         "cpu_moe" => manual && model.is_moe(),
-        "reserve" => !manual,
+        "reserve" => strata || !manual,
         _ => true,
     }
 }
