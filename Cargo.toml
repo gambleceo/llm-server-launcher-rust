@@ -1,0 +1,35 @@
+[package]
+name = "llm-server-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Lightweight cross-platform launcher for llama.cpp's llama-server, tuned for AMD Radeon"
+repository = "https://github.com/gambleceo/llm-server-launcher-rust"
+publish = false
+
+[lib]
+name = "llm_server_launcher"
+
+[dependencies]
+getrandom = "0.4"
+listeners = "0.6"
+open = "5"
+regex-lite = "0.1"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

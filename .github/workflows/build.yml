@@ -1,0 +1,47 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows, exe: llm-server-launcher.exe }
+          - { os: ubuntu-22.04, name: linux, exe: llm-server-launcher }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev xvfb libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: The window opens and stays open
+        if: runner.os == 'Linux'
+        run: |
+          code=0
+          LLM_SERVER_LAUNCHER_HOME=$RUNNER_TEMP/settings timeout 10 xvfb-run -a target/release/llm-server-launcher || code=$?
+          test $code -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llm-server-launcher-${{ matrix.name }}
+          path: target/release/${{ matrix.exe }}

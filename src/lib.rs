@@ -1,0 +1,11 @@
+//! LLM Server Launcher: a small desktop front end for llama.cpp's llama-server.
+
+pub mod catalog;
+pub mod config;
+pub mod gguf;
+pub mod llama;
+pub mod params;
+pub mod recommend;
+pub mod server;
+
+pub const APP_NAME: &str = "LLM Server Launcher";

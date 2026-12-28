@@ -1,0 +1,8 @@
+/target/
+
+# never publish keys, local settings or models
+api-key*.txt
+settings.json
+running.json
+*.gguf
+*.log

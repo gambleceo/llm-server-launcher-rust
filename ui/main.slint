@@ -1,0 +1,755 @@
+import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, SpinBox } from "std-widgets.slint";
+
+export enum ServerState { stopped, starting, running, stopping }
+export enum FieldKind { number, text, choice, switch, file }
+export enum Overlay { none, message, paths, about }
+
+export struct ModelRow {
+    name: string,
+    detail: string,
+    problem: bool,
+    running: bool,
+}
+
+export struct Field {
+    key: string,
+    label: string,
+    help: string,
+    kind: FieldKind,
+    enabled: bool,
+    changed: bool,
+    recommended: string,
+    number: int,
+    low: int,
+    high: int,
+    step: int,
+    text: string,
+    choices: [string],
+    index: int,
+    checked: bool,
+}
+
+export global App {
+    // models
+    in property <[ModelRow]> models;
+    in-out property <int> current: -1;
+    callback search(string);
+    callback select(int);
+    callback refresh();
+    // the chosen model
+    in property <string> title;
+    in property <string> meta;
+    in property <string> warning;
+    in property <[Field]> fields;
+    in-out property <int> tab;
+    in property <[string]> tabs;
+    in property <bool> usable;
+    in property <string> command;
+    callback open-tab(int);
+    callback set-number(string, int);
+    callback set-text(string, string) -> bool;
+    callback set-choice(string, int);
+    callback set-switch(string, bool);
+    callback browse(string);
+    callback reset(string);
+    callback reset-all();
+    callback copy-command();
+    // network
+    in property <string> address;
+    callback open-chat();
+    callback copy-key();
+    callback copy-opencode();
+    // server
+    in property <ServerState> state;
+    in property <string> state-text;
+    in property <string> speed;
+    in property <string> build;
+    in property <string> notice;
+    in property <bool> can-start;
+    callback toggle();
+    in property <[string]> log;
+    callback copy-log();
+    // overlays
+    in-out property <Overlay> overlay;
+    in property <string> message;
+    in property <[string]> answers;
+    callback answer(int);
+    in-out property <string> binary;
+    in property <[string]> folders;
+    in-out property <int> folder: -1;
+    in property <string> version;
+    callback open-paths();
+    callback browse-binary();
+    callback add-folder();
+    callback remove-folder(int);
+    callback save-paths();
+}
+
+global Theme {
+    out property <string> mono: Platform.os == OperatingSystemType.windows ? "Consolas" : Platform.os == OperatingSystemType.macos ? "Menlo" : "DejaVu Sans Mono";
+    out property <brush> dim: Palette.foreground.transparentize(0.4);
+    out property <brush> line: Palette.foreground.transparentize(0.88);
+    out property <brush> hover: Palette.foreground.transparentize(0.94);
+    out property <brush> selected: Palette.foreground.transparentize(0.89);
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> good: dark ? #4cc38a : #1f8a55;
+    out property <color> busy: dark ? #e5a03c : #a8650a;
+    out property <color> idle: dark ? #8a8f98 : #7a7f88;
+    pure public function state-color(state: ServerState) -> color {
+        state == ServerState.running ? good : state == ServerState.stopped ? idle : busy
+    }
+}
+
+component ModelItem inherits Rectangle {
+    in property <ModelRow> entry;
+    in property <bool> current;
+    callback clicked();
+    callback opened();
+    height: 58px;
+    background: current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: entry.name + ", " + entry.detail;
+    accessible-item-selectable: true;
+    accessible-item-selected: current;
+    accessible-action-default => { root.clicked(); }
+
+    Rectangle {
+        x: 0;
+        width: 3px;
+        background: Palette.accent-background;
+        visible: root.current;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 14px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 8px;
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.entry.name;
+                font-weight: 600;
+                overflow: elide;
+                color: root.entry.problem ? Theme.dim : Palette.foreground;
+            }
+            Text {
+                text: root.entry.detail;
+                overflow: elide;
+                font-size: 0.92rem;
+                color: root.entry.problem ? Theme.busy : Theme.dim;
+            }
+        }
+        if root.entry.running: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.good;
+            }
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        double-clicked => { root.opened(); }
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback clicked();
+    height: 40px;
+    accessible-role: tab;
+    accessible-label: text;
+    accessible-item-selectable: true;
+    accessible-item-selected: current;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: focus;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: root.current || touch.has-hover ? Palette.foreground : Theme.dim;
+        }
+    }
+    Rectangle {
+        y: parent.height - self.height;
+        height: 2px;
+        background: Palette.accent-background;
+        visible: root.current;
+    }
+    Rectangle {
+        border-width: 1px;
+        border-color: Palette.foreground;
+        border-radius: 3px;
+        visible: focus.has-focus;
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Editors copy the value in, instead of binding to it: typing would break a binding, and a reset would no longer show.
+component TextField inherits HorizontalLayout {
+    in property <Field> field;
+    private property <string> value: field.text;
+    private property <bool> bad;
+    spacing: 8px;
+    changed value => {
+        if edit.text != value && !(edit.has-focus && bad) {
+            edit.text = value;
+            bad = false;
+        }
+    }
+    init => { edit.text = value; }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        edit := LineEdit {
+            enabled: root.field.enabled;
+            accessible-label: root.field.label;
+            edited(text) => { root.bad = !App.set-text(root.field.key, text); }
+        }
+        if root.bad: Text {
+            text: "Это значение не подходит, действует прежнее: " + root.field.text;
+            color: Theme.busy;
+            wrap: word-wrap;
+        }
+    }
+    if field.kind == FieldKind.file: VerticalLayout {
+        alignment: start;
+        Button {
+            text: "Выбрать…";
+            enabled: root.field.enabled;
+            clicked => { App.browse(root.field.key); }
+        }
+    }
+}
+
+component NumberField inherits SpinBox {
+    in property <Field> field;
+    private property <int> number: field.number;
+    minimum: field.low;
+    maximum: field.high;
+    step-size: field.step;
+    enabled: field.enabled;
+    accessible-label: field.label;
+    changed number => { if self.value != number { self.value = number; } }
+    init => { self.value = number; }
+    edited(value) => { App.set-number(root.field.key, value); }
+}
+
+component ChoiceField inherits ComboBox {
+    in property <Field> field;
+    private property <int> index: field.index;
+    model: field.choices;
+    enabled: field.enabled;
+    accessible-label: field.label;
+    changed index => { if self.current-index != index { self.current-index = index; } }
+    init => { self.current-index = index; }
+    selected => { App.set-choice(root.field.key, self.current-index); }
+}
+
+component SwitchField inherits CheckBox {
+    in property <Field> field;
+    private property <bool> on: field.checked;
+    min-height: 32px;
+    text: self.checked ? "Включено" : "Выключено";
+    enabled: field.enabled;
+    accessible-label: field.label;
+    changed on => { if self.checked != on { self.checked = on; } }
+    init => { self.checked = on; }
+    toggled => { App.set-switch(root.field.key, self.checked); }
+}
+
+component FieldRow inherits HorizontalLayout {
+    in property <Field> field;
+    spacing: 16px;
+    Text {
+        width: 210px;
+        text: root.field.label;
+        wrap: word-wrap;
+        font-weight: root.field.changed ? 700 : 400;
+        color: root.field.enabled ? Palette.foreground : Theme.dim;
+        vertical-alignment: top;
+        height: 32px;
+        // sits on the same line as the text inside the editor
+        y: 6px;
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: start;
+        spacing: 4px;
+        if root.field.kind == FieldKind.number: NumberField { field: root.field; }
+        if root.field.kind == FieldKind.text || root.field.kind == FieldKind.file: TextField { field: root.field; }
+        if root.field.kind == FieldKind.choice: ChoiceField { field: root.field; }
+        if root.field.kind == FieldKind.switch: SwitchField { field: root.field; }
+        if root.field.help != "": Text {
+            text: root.field.help;
+            color: Theme.dim;
+            font-size: 0.92rem;
+            wrap: word-wrap;
+        }
+        if root.field.changed: Text {
+            text: "Рекомендуется: " + root.field.recommended;
+            color: Theme.dim;
+            font-size: 0.92rem;
+            overflow: elide;
+        }
+    }
+    VerticalLayout {
+        width: 92px;
+        alignment: start;
+        if root.field.changed: Button {
+            text: "Вернуть";
+            accessible-label: "Вернуть рекомендованное: " + root.field.label;
+            clicked => { App.reset(root.field.key); }
+        }
+    }
+}
+
+component SettingsPage inherits ScrollView {
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+        alignment: start;
+        for field in App.fields: FieldRow { field: field; }
+        if App.tab == 4: VerticalLayout {
+            spacing: 12px;
+            Text {
+                text: "Адрес для программ: " + App.address;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button {
+                    text: "Открыть чат в браузере";
+                    enabled: App.state == ServerState.running;
+                    clicked => { App.open-chat(); }
+                }
+                Button {
+                    text: "Копировать ключ";
+                    clicked => { App.copy-key(); }
+                }
+                Button {
+                    text: "Копировать конфиг OpenCode";
+                    clicked => { App.copy-opencode(); }
+                }
+            }
+        }
+    }
+}
+
+component LogPage inherits VerticalLayout {
+    padding: 20px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    spacing: 8px;
+    Rectangle {
+        vertical-stretch: 1;
+        list := ListView {
+            private property <int> count: App.log.length;
+            changed count => { if count > 0 { self.ensure-row-visible(count - 1, ScrollBehavior.instant); } }
+            init => { if count > 0 { self.ensure-row-visible(count - 1, ScrollBehavior.instant); } }
+            for line in App.log: Text {
+                height: 19px;
+                text: line;
+                font-family: Theme.mono;
+                font-size: 0.92rem;
+                vertical-alignment: center;
+            }
+        }
+        if App.log.length == 0: Text {
+            text: "Здесь появится вывод llama-server";
+            color: Theme.dim;
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Копировать журнал";
+            enabled: App.log.length > 0;
+            clicked => { App.copy-log(); }
+        }
+    }
+}
+
+component Sheet inherits Rectangle {
+    in property <length> sheet-width: 520px;
+    in property <string> title;
+    callback dismissed();
+    background: #00000080;
+    TouchArea { }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismissed();
+            }
+            accept // the window behind must not react
+        }
+        Rectangle {
+            width: min(root.sheet-width, root.width - 32px);
+            height: min(content.preferred-height, root.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line;
+            accessible-role: groupbox;
+            accessible-label: root.title;
+            content := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                if root.title != "": Text {
+                    text: root.title;
+                    font-size: 1.25rem;
+                    font-weight: 600;
+                }
+                @children
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "LLM Server Launcher";
+    icon: @image-url("icon.png");
+    preferred-width: 1120px;
+    preferred-height: 760px;
+    min-width: 820px;
+    min-height: 480px;
+    background: Palette.background;
+
+    public function copy-text(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.text = "";
+    }
+
+    clipboard := TextInput {
+        x: -10px;
+        width: 0;
+        height: 0;
+        visible: false;
+        single-line: false;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: 280px;
+                background: Palette.alternate-background;
+                VerticalLayout {
+                    VerticalLayout {
+                        padding: 12px;
+                        LineEdit {
+                            placeholder-text: "Найти модель";
+                            accessible-label: "Найти модель";
+                            edited(text) => { App.search(text); }
+                        }
+                    }
+                    model-keys := FocusScope {
+                        vertical-stretch: 1;
+                        accessible-role: list;
+                        accessible-label: "Модели";
+                        key-pressed(event) => {
+                            if event.text == Key.DownArrow && App.current < App.models.length - 1 {
+                                App.select(App.current + 1);
+                                models.ensure-row-visible(App.current, ScrollBehavior.instant);
+                                return accept;
+                            }
+                            if event.text == Key.UpArrow && App.current > 0 {
+                                App.select(App.current - 1);
+                                models.ensure-row-visible(App.current, ScrollBehavior.instant);
+                                return accept;
+                            }
+                            reject
+                        }
+                        models := ListView {
+                            for entry[i] in App.models: ModelItem {
+                                entry: entry;
+                                current: i == App.current;
+                                clicked => {
+                                    model-keys.focus();
+                                    App.select(i);
+                                }
+                                opened => { if App.can-start && App.state == ServerState.stopped { App.toggle(); } }
+                            }
+                        }
+                        Rectangle {
+                            visible: model-keys.has-focus;
+                            border-width: 1px;
+                            border-color: Theme.selected;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Button {
+                            text: "Папки…";
+                            clicked => { App.open-paths(); }
+                        }
+                        Button {
+                            text: "Обновить";
+                            clicked => { App.refresh(); }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    padding: 20px;
+                    padding-bottom: 8px;
+                    spacing: 16px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text {
+                            text: App.title;
+                            font-size: 1.5rem;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: App.meta;
+                            color: Theme.dim;
+                            wrap: word-wrap;
+                        }
+                        if App.warning != "": Text {
+                            text: App.warning;
+                            color: Theme.busy;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        Button {
+                            min-width: 130px;
+                            text: App.state == ServerState.stopped || App.state == ServerState.stopping ? "Запустить" : "Остановить";
+                            primary: App.state == ServerState.stopped;
+                            enabled: App.can-start;
+                            clicked => { App.toggle(); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    alignment: start;
+                    for name[i] in App.tabs: Tab {
+                        text: name;
+                        current: i == App.tab;
+                        clicked => { App.open-tab(i); }
+                    }
+                }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    if App.tab < 5 && App.usable: SettingsPage { width: 100%; height: 100%; }
+                    if App.tab == 5: LogPage { width: 100%; height: 100%; }
+                }
+                HorizontalLayout {
+                    padding: 12px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        read-only: true;
+                        text: App.command;
+                        accessible-label: "Команда запуска";
+                        font-family: Theme.mono;
+                    }
+                    Button {
+                        text: "Копировать команду";
+                        enabled: App.command != "";
+                        clicked => { App.copy-command(); }
+                    }
+                    Button {
+                        text: "Вернуть все";
+                        accessible-label: "Вернуть все рекомендованные настройки";
+                        enabled: App.usable;
+                        clicked => { App.reset-all(); }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            height: 30px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.state-color(App.state);
+                }
+            }
+            Text {
+                text: App.state-text;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: App.notice != "" ? App.notice : App.speed;
+                color: Theme.dim;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: App.build;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                width: about.preferred-width;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "О программе";
+                accessible-action-default => { App.overlay = Overlay.about; }
+                clicked => { App.overlay = Overlay.about; }
+                about := Text {
+                    text: "О программе";
+                    color: parent.has-hover ? Palette.foreground : Theme.dim;
+                    vertical-alignment: center;
+                    height: 100%;
+                }
+            }
+        }
+    }
+
+    if App.overlay == Overlay.message: Sheet {
+        dismissed => { App.answer(App.answers.length - 1); }
+        Text {
+            text: App.message;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            for text[i] in App.answers: Button {
+                text: text;
+                primary: i == 0;
+                clicked => { App.answer(i); }
+            }
+        }
+    }
+    if App.overlay == Overlay.paths: Sheet {
+        title: "Папки и llama.cpp";
+        sheet-width: 640px;
+        dismissed => { App.overlay = Overlay.none; }
+        Text { text: "Программа llama-server"; }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> App.binary;
+                accessible-label: "Программа llama-server";
+            }
+            Button {
+                text: "Выбрать…";
+                clicked => { App.browse-binary(); }
+            }
+        }
+        Text { text: "Папки с моделями. Вложенные папки просматриваются тоже."; wrap: word-wrap; }
+        Rectangle {
+            height: 170px;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: 4px;
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                for folder[i] in App.folders: Rectangle {
+                    height: 32px;
+                    background: i == App.folder ? Theme.selected : folder-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: folder;
+                    accessible-item-selected: i == App.folder;
+                    accessible-action-default => { App.folder = i; }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: folder;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    folder-touch := TouchArea { clicked => { App.folder = i; } }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Добавить папку…";
+                clicked => { App.add-folder(); }
+            }
+            Button {
+                text: "Убрать из списка";
+                enabled: App.folder >= 0;
+                clicked => { App.remove-folder(App.folder); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Отмена";
+                clicked => { App.overlay = Overlay.none; }
+            }
+            Button {
+                text: "Сохранить";
+                primary: true;
+                clicked => { App.save-paths(); }
+            }
+        }
+    }
+    if App.overlay == Overlay.about: Sheet {
+        title: "LLM Server Launcher " + App.version;
+        sheet-width: 420px;
+        dismissed => { App.overlay = Overlay.none; }
+        Text {
+            text: "Запускает llama-server из llama.cpp и подбирает настройки для видеокарт AMD.";
+            wrap: word-wrap;
+        }
+        AboutSlint { height: 120px; }
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Закрыть";
+                clicked => { App.overlay = Overlay.none; }
+            }
+        }
+    }
+}
