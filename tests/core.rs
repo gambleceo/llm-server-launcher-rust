@@ -76,6 +76,24 @@ fn make_gguf(path: &Path, meta: &[(&str, Meta)]) {
     fs::write(path, out).unwrap();
 }
 
+/// Adds tensors of the given sizes to a file without any; the data itself is a hole.
+fn add_tensors(path: &Path, tensors: &[(&str, u64)]) {
+    let mut out = fs::read(path).unwrap();
+    out[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+    let mut offset = 0u64;
+    for (name, size) in tensors {
+        put(&mut out, &text(name), false);
+        out.extend(1u32.to_le_bytes());
+        out.extend(size.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += size.next_multiple_of(32);
+    }
+    let data = (out.len() as u64).next_multiple_of(32);
+    fs::write(path, out).unwrap();
+    fs::OpenOptions::new().write(true).open(path).unwrap().set_len(data + offset).unwrap();
+}
+
 fn moe_meta(name: &str) -> Vec<(&'static str, Meta)> {
     vec![
         ("general.architecture", text("testmoe")),
@@ -152,6 +170,7 @@ fn scan_groups_shards_and_skips_helpers() {
     make_gguf(&root.join("p/Part-Q4_K_M-00002-of-00002.gguf"), &moe_meta("ignored"));
     make_gguf(&root.join(".cache/ghost.gguf"), &moe_meta("ghost"));
     make_gguf(&root.join("MTP/mtp-Big-Q8_0.gguf"), &moe_meta("draft"));
+    make_gguf(&root.join("dflash2-Big-Q8_0.gguf"), &moe_meta("draft"));
     let models = scan(&[root.into(), root.join("s")]); // overlapping folders do not duplicate models
     let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["Big Name", "Part", "Test MoE 35B"]);
@@ -204,6 +223,34 @@ fn amd_defaults_for_a_big_moe() {
     assert_eq!(get("--api-key-file"), Some("key.txt"));
     assert_eq!((get("--mmproj"), get("--reasoning")), (None, None));
     assert_eq!(recommend(&m, &[], Machine { ram: 32_000_000_000, cores: 8 }).text("load_mode"), "mmap");
+}
+
+#[test]
+fn lookup_tables_do_not_count_as_video_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.gguf");
+    make_gguf(&file, &moe_meta("x"));
+    assert_eq!(gguf::table_bytes(&file).unwrap(), 0);
+    add_tensors(&file, &[("token_embd.weight", 320), ("blk.0.ffn_up_exps.weight", 6400), ("per_layer_token_embd.weight", 960)]);
+    assert_eq!(gguf::table_bytes(&file).unwrap(), 960); // the token embedding is the output matrix too
+    make_gguf(&file, &moe_meta("x"));
+    add_tensors(&file, &[("token_embd.weight", 320), ("output.weight", 320), ("per_layer_token_embd.weight", 960)]);
+    assert_eq!(gguf::table_bytes(&file).unwrap(), 1280);
+    assert_eq!(scan(&[dir.path().into()])[0].tables, 1280);
+}
+
+#[test]
+fn placement_follows_what_the_card_must_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = moe(dir.path());
+    let pick = |size: u64, tables: u64| {
+        let v = recommend(&Model { size, tables, ..base.clone() }, &parse_devices(DEVICES), PC);
+        (v.text("placement").to_string(), v.int("reserve"), v.int("ubatch"))
+    };
+    // Qwen4-35B-A3B: IQ3_XXS and UD-Q4_K_XL, then a 111 GB model
+    assert_eq!(pick(27_058_172_384, 12_537_376_960), ("auto".into(), 512, 512));
+    assert_eq!(pick(36_239_364_384, 12_537_376_960), ("cache".into(), 2048, 2048));
+    assert_eq!(pick(111_000_000_000, 0), ("auto".into(), 1024, 2048));
 }
 
 #[test]

@@ -1,9 +1,9 @@
-//! Minimal GGUF metadata reader: the header only.
+//! Minimal GGUF reader: the header only, never the weights.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
 /// Longer arrays (token lists) are skipped, not stored.
@@ -151,8 +151,8 @@ impl Reader {
     }
 }
 
-/// Reads the key/value header of a GGUF file.
-pub fn read_metadata(path: &Path) -> Result<HashMap<String, Value>, Error> {
+/// Opens a GGUF file and reads its key/value header. Returns the reader at the tensor list, and the number of tensors.
+fn open(path: &Path) -> Result<(Reader, u64, HashMap<String, Value>), Error> {
     let mut r = Reader(BufReader::with_capacity(1 << 16, File::open(path)?));
     if &r.bytes::<4>()? != b"GGUF" {
         return Err(bad("это не GGUF"));
@@ -161,7 +161,7 @@ pub fn read_metadata(path: &Path) -> Result<HashMap<String, Value>, Error> {
     if !(2..=3).contains(&version) {
         return Err(bad(format!("версия GGUF {version} не поддерживается")));
     }
-    r.u64()?; // tensor count
+    let tensors = r.u64()?;
     let count = r.u64()?;
     let mut meta = HashMap::new();
     for _ in 0..count {
@@ -169,7 +169,34 @@ pub fn read_metadata(path: &Path) -> Result<HashMap<String, Value>, Error> {
         let kind = r.u32()?;
         meta.insert(key, r.value(kind)?);
     }
-    Ok(meta)
+    Ok((r, tensors, meta))
+}
+
+/// Reads the key/value header of a GGUF file.
+pub fn read_metadata(path: &Path) -> Result<HashMap<String, Value>, Error> {
+    Ok(open(path)?.2)
+}
+
+/// Bytes of the lookup tables in this file (token and n-gram embeddings). llama.cpp keeps them in RAM or on the disk
+/// wherever the layers go, so they take no video memory.
+pub fn table_bytes(path: &Path) -> Result<u64, Error> {
+    let (mut r, count, meta) = open(path)?;
+    let mut tensors = Vec::new();
+    for _ in 0..count {
+        let name = r.string()?;
+        let dims = r.u32()?;
+        r.skip(u64::from(dims) * 8 + 4)?; // the shape and the type
+        tensors.push((r.u64()?, name));
+    }
+    let align = meta.get("general.alignment").and_then(Value::as_int).and_then(|n| u64::try_from(n).ok()).unwrap_or(32).max(1);
+    let data = r.0.stream_position()?.next_multiple_of(align);
+    let end = r.0.get_ref().metadata()?.len().saturating_sub(data);
+    tensors.sort();
+    // without its own output matrix the model multiplies by the token embedding, and that copy is in video memory
+    let own_output = tensors.iter().any(|(_, name)| name == "output.weight");
+    let ends = tensors.iter().skip(1).map(|t| t.0).chain([end]);
+    let is_table = |name: &str| name == "per_layer_token_embd.weight" || (name == "token_embd.weight" && own_output);
+    Ok(tensors.iter().zip(ends).filter(|((_, name), _)| is_table(name)).map(|((start, _), end)| end.saturating_sub(*start)).sum())
 }
 
 /// llama.cpp's general.file_type, for files without a quant in the name.

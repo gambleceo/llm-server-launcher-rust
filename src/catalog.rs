@@ -14,7 +14,7 @@ static SHARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(.+)-(\d{5})-
 static SHARD_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
 static QUANT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:UD-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|BF16|F16|F32)").unwrap());
-static DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(mtp|dflash|draft|eagle3?)-").unwrap());
+static DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(mtp|dflash2?|draft|eagle3?)-").unwrap());
 
 #[derive(Debug, Clone, Default)]
 pub struct Model {
@@ -23,6 +23,8 @@ pub struct Model {
     pub quant: String,
     /// All shards together, bytes.
     pub size: u64,
+    /// The part of `size` that never goes to the graphics card: token and n-gram embeddings.
+    pub tables: u64,
     pub arch: String,
     pub layers: i64,
     pub context: i64,
@@ -195,6 +197,7 @@ fn describe(path: &Path, shards: &[PathBuf], root: &Path) -> Option<Model> {
     model.top_p = sampling("top_p");
     model.top_k = sampling("top_k").map(|x| x as i64);
     model.min_p = sampling("min_p");
+    model.tables = shards.iter().filter_map(|p| gguf::table_bytes(p).ok()).sum();
     model.mmproj = find_mmproj(path.parent()?, root);
     model.arch = arch;
     Some(model)
