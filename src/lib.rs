@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod config;
 pub mod gguf;
 pub mod llama;
+pub mod monitor;
 pub mod params;
 pub mod recommend;
 pub mod server;

@@ -29,6 +29,20 @@ export struct Field {
     checked: bool,
 }
 
+export struct Meter {
+    title: string,
+    value: string,
+    detail: string,
+    note: string,
+    line: [float],
+    second: [float],
+}
+
+export struct MeterPair {
+    left: Meter,
+    right: Meter,
+}
+
 export global App {
     // models
     in property <[ModelRow]> models;
@@ -69,6 +83,9 @@ export global App {
     callback toggle();
     in property <[string]> log;
     callback copy-log();
+    // load of the computer
+    in property <[MeterPair]> meters;
+    pure callback trace([float], length, length, bool) -> string;
     // overlays
     in-out property <Overlay> overlay;
     in property <string> message;
@@ -391,6 +408,101 @@ component LogPage inherits VerticalLayout {
     }
 }
 
+component Graph inherits Rectangle {
+    in property <Meter> meter;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 4px;
+    clip: true;
+    for i in 3: Rectangle {
+        y: root.height * (i + 1) / 4;
+        height: 1px;
+        background: Theme.hover;
+    }
+    for i in 5: Rectangle {
+        x: root.width * (i + 1) / 6;
+        width: 1px;
+        background: Theme.hover;
+    }
+    Path {
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: App.trace(root.meter.line, self.width, self.height, true);
+        fill: Palette.accent-background.with-alpha(0.18);
+    }
+    if root.meter.second.length > 0: Path {
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: App.trace(root.meter.second, self.width, self.height, false);
+        stroke: Theme.busy;
+        stroke-width: 1.5px;
+    }
+    Path {
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: App.trace(root.meter.line, self.width, self.height, false);
+        stroke: Palette.accent-background;
+        stroke-width: 1.5px;
+    }
+}
+
+component MeterView inherits VerticalLayout {
+    in property <Meter> meter;
+    spacing: 4px;
+    accessible-role: groupbox;
+    accessible-label: meter.title + ": " + meter.value + ", " + meter.detail + " " + meter.note;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.meter.title;
+            font-weight: 600;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text { text: root.meter.value; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.meter.detail;
+            color: root.meter.second.length > 0 ? Theme.busy : Theme.dim;
+            font-size: 0.92rem;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text {
+            text: root.meter.note;
+            color: Theme.dim;
+            font-size: 0.92rem;
+        }
+    }
+    Graph {
+        meter: root.meter;
+        vertical-stretch: 1;
+        min-height: 64px;
+    }
+}
+
+component MonitorPage inherits ScrollView {
+    private property <length> column: (self.width - 64px) / 2;
+    VerticalLayout {
+        padding: 20px;
+        padding-top: 14px;
+        padding-bottom: 8px;
+        spacing: 16px;
+        if App.meters.length == 0: Text {
+            text: "Измеряю…";
+            color: Theme.dim;
+        }
+        for pair in App.meters: HorizontalLayout {
+            spacing: 24px;
+            vertical-stretch: 1;
+            MeterView { meter: pair.left; width: root.column; }
+            MeterView { meter: pair.right; width: root.column; }
+        }
+    }
+}
+
 component Sheet inherits Rectangle {
     in property <length> sheet-width: 520px;
     in property <string> title;
@@ -433,7 +545,7 @@ export component MainWindow inherits Window {
     icon: @image-url("icon.png");
     preferred-width: 1120px;
     preferred-height: 760px;
-    min-width: 820px;
+    min-width: 920px;
     min-height: 480px;
     background: Palette.background;
 
@@ -569,6 +681,7 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     if App.tab < 5 && App.usable: SettingsPage { width: 100%; height: 100%; }
                     if App.tab == 5: LogPage { width: 100%; height: 100%; }
+                    if App.tab == 6: MonitorPage { width: 100%; height: 100%; }
                 }
                 HorizontalLayout {
                     padding: 12px;

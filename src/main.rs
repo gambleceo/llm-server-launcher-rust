@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use llm_server_launcher::catalog::{self, Model};
 use llm_server_launcher::config::{Config, default_folder, lan_address, opencode_config};
 use llm_server_launcher::llama::{self, Build, Machine};
+use llm_server_launcher::monitor::{self, History, Monitor, Sample};
 use llm_server_launcher::params::{self, GROUPS, Kind, NETWORK, PARAMS, Param, Value, Values, relevant};
 use llm_server_launcher::recommend::recommend;
 use llm_server_launcher::server::{Server, State, end_process, port_busy, port_owner};
@@ -20,6 +21,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model as _, ModelRc, SharedSt
 slint::include_modules!();
 
 const LOG_TAB: i32 = GROUPS.len() as i32;
+const MONITOR_TAB: i32 = LOG_TAB + 1;
 const LOG_LINES: usize = 3000;
 
 thread_local! {
@@ -73,6 +75,9 @@ struct Controller {
     folders: Rc<VecModel<SharedString>>,
     server: Server,
     state: State,
+    monitor: Monitor,
+    history: History,
+    meters: Rc<VecModel<MeterPair>>,
     question: Question,
     quitting: bool,
     unsaved: bool,
@@ -226,6 +231,7 @@ impl Controller {
         self.field_params = PARAMS.iter().filter(|p| self.usable() && p.group == group).collect();
         let fields: Vec<Field> = self.field_params.clone().into_iter().map(|p| self.field(p)).collect();
         self.fields.set_vec(fields);
+        self.watch_load();
     }
 
     fn options(&self, param: &Param) -> Vec<(String, String)> {
@@ -492,6 +498,7 @@ impl Controller {
             self.list_models();
         }
         self.show_state();
+        self.watch_load();
         if self.quitting && self.state == State::Stopped {
             let _ = slint::quit_event_loop();
         } else if let Some(failure) = update.failure {
@@ -516,6 +523,36 @@ impl Controller {
             State::Stopping => false,
             _ => true,
         });
+    }
+
+    // ---------------------------------------------------------------- load of the computer
+
+    /// Measures while someone looks, and while a model runs, so that the graphs already show how it loaded.
+    fn watch_load(&mut self) {
+        let open = self.app().get_tab() == MONITOR_TAB;
+        self.monitor.set_wanted(open || self.state != State::Stopped);
+        if open {
+            self.show_load();
+        }
+    }
+
+    fn measured(&mut self, sample: Option<Sample>) {
+        self.history.push(sample);
+        if self.app().get_tab() == MONITOR_TAB {
+            self.show_load();
+        }
+    }
+
+    fn show_load(&self) {
+        let meters: Vec<Meter> = self.history.meters().into_iter().map(meter_view).collect();
+        let pairs = meters.as_chunks::<2>().0.iter().cloned().map(|[left, right]| MeterPair { left, right });
+        if pairs.len() == self.meters.row_count() {
+            for (i, pair) in pairs.enumerate() {
+                self.meters.set_row_data(i, pair);
+            }
+        } else {
+            self.meters.set_vec(pairs.collect::<Vec<_>>());
+        }
     }
 
     // ---------------------------------------------------------------- network
@@ -627,6 +664,17 @@ impl Controller {
     }
 }
 
+fn meter_view(m: monitor::Meter) -> Meter {
+    Meter {
+        title: m.title.into(),
+        value: m.value.into(),
+        detail: m.detail.into(),
+        note: m.note.into(),
+        line: ModelRc::new(VecModel::from(m.line)),
+        second: ModelRc::new(VecModel::from(m.second)),
+    }
+}
+
 /// System dialogs run their own event loop, so nothing may be borrowed while one is open.
 fn pick_file(title: &str, start: &str, filter: Option<(&str, &[&str])>) -> Option<String> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
@@ -681,6 +729,10 @@ fn connect(ui: &MainWindow) {
     });
 
     let app = ui.global::<App>();
+    app.on_trace(|points, width, height, filled| {
+        let points: Vec<f32> = points.iter().collect();
+        monitor::trace(&points, width, height, filled).into()
+    });
     app.on_set_text(|key, text| with(|c| c.set_text(&key, &text)).unwrap_or(false));
     app.on_browse(|key| {
         let now = with(|c| c.values.text(&key).to_string()).unwrap_or_default();
@@ -751,6 +803,9 @@ fn main() -> Result<(), slint::PlatformError> {
         folders: Rc::default(),
         server,
         state: State::Stopped,
+        monitor: Monitor::new(|sample| on_ui_thread(move |c| c.measured(sample))),
+        history: History::default(),
+        meters: Rc::default(),
         question: Question::Notice,
         quitting: false,
         unsaved: false,
@@ -761,8 +816,9 @@ fn main() -> Result<(), slint::PlatformError> {
     app.set_models(controller.rows.clone().into());
     app.set_fields(controller.fields.clone().into());
     app.set_log(controller.log.clone().into());
+    app.set_meters(controller.meters.clone().into());
     app.set_folders(controller.folders.clone().into());
-    app.set_tabs(ModelRc::new(VecModel::from_iter(GROUPS.iter().chain(&["Журнал"]).map(|t| SharedString::from(*t)))));
+    app.set_tabs(ModelRc::new(VecModel::from_iter(GROUPS.iter().chain(&["Журнал", "Нагрузка"]).map(|t| SharedString::from(*t)))));
     app.set_version(env!("CARGO_PKG_VERSION").into());
     app.set_title("Поиск моделей…".into());
 
